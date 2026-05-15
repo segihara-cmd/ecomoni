@@ -1,0 +1,163 @@
+"""
+EcoMoni — 반도체 레버리지 포트폴리오 매크로 리스크 모니터
+=========================================================
+평일 기준 시장 체제(RISK_ON / CAUTION / RISK_OFF)를 판단하고
+텔레그램으로 행동 가이드를 전달합니다.
+
+매수/매도 추천기가 아닌, 감정 개입을 줄이기 위한 상태 알림 시스템입니다.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import math
+import sys
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import config
+from data_fetcher import MarketData, fetch_all_market_data
+from regime_engine import RegimeResult, evaluate_regime, format_indicator_line
+from telegram_sender import send_message
+
+
+def setup_logging() -> Path:
+    """날짜별 로그 파일 설정."""
+    log_dir = Path(config.LOG_DIR)
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    tz = ZoneInfo(config.TIMEZONE)
+    today = datetime.now(tz).strftime("%Y-%m-%d")
+    log_path = log_dir / f"ecomoni_{today}.log"
+
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.setLevel(logging.INFO)
+
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
+    fh = logging.FileHandler(log_path, encoding="utf-8")
+    fh.setFormatter(fmt)
+    root.addHandler(fh)
+
+    # Windows 콘솔(cp949)에서도 유니코드(이모지 등) 출력 가능하도록 UTF-8 래퍼 사용
+    try:
+        stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    except Exception:
+        stdout = sys.stdout
+    sh = logging.StreamHandler(stdout)
+    sh.setFormatter(fmt)
+    root.addHandler(sh)
+
+    return log_path
+
+
+def is_weekday_kst() -> bool:
+    """한국 시간 기준 평일(월~금) 여부."""
+    tz = ZoneInfo(config.TIMEZONE)
+    wd = datetime.now(tz).weekday()
+    return wd < 5
+
+
+def build_message(data: MarketData, result: RegimeResult) -> str:
+    """텔레그램 메시지 본문 생성."""
+    tz = ZoneInfo(config.TIMEZONE)
+    date_str = datetime.now(tz).strftime("%Y-%m-%d")
+
+    lines = [
+        "[반도체 레버리지 리스크 모니터링]",
+        "",
+        f"📅 {date_str}",
+        "",
+        f"현재 상태: {result.regime}",
+        "",
+        "원인:",
+    ]
+    for t in result.triggers[:8]:
+        lines.append(f"• {t}")
+
+    lines.extend([
+        "",
+        "지표 요약:",
+        f"• {format_indicator_line(data.us10y)}",
+    ])
+    if data.real_rate and not math.isnan(data.real_rate.value):
+        lines.append(f"• {format_indicator_line(data.real_rate)}")
+    else:
+        lines.append("• 실질금리: 데이터 없음")
+    lines.extend([
+        f"• {format_indicator_line(data.dxy)}",
+        f"• {format_indicator_line(data.sox)}",
+        f"• {format_indicator_line(data.nvda)}",
+        f"• {format_indicator_line(data.wti)}",
+        "",
+        "시장 해석:",
+        result.interpretation,
+        "",
+        "행동 가이드:",
+    ])
+    for action in result.action_guide:
+        lines.append(f"• {action}")
+
+    if data.is_holiday_warning:
+        lines.extend(["", "⚠️ 일부 데이터가 오래되었을 수 있습니다(휴장·지연)."])
+
+    if data.fetch_errors:
+        lines.extend(["", "⚠️ 수집 경고:"])
+        for err in data.fetch_errors[:3]:
+            lines.append(f"• {err}")
+
+    return "\n".join(lines)
+
+
+def run(skip_weekday_check: bool = False, dry_run: bool = False) -> int:
+    """
+    메인 실행.
+    Returns: 종료 코드 (0=성공, 1=실패)
+    """
+    log_path = setup_logging()
+    logger = logging.getLogger("main")
+    logger.info("EcoMoni 실행 시작 (로그: %s)", log_path)
+
+    if not skip_weekday_check and not is_weekday_kst():
+        logger.info("주말(한국 기준) — 실행 건너뜀")
+        return 0
+
+    try:
+        data = fetch_all_market_data()
+        result = evaluate_regime(data)
+        logger.info("체제 판단: %s (RISK_ON=%d/5, CAUTION후보=%d)",
+                    result.regime, result.risk_on_score, result.caution_score)
+
+        message = build_message(data, result)
+        logger.debug("메시지:\n%s", message)
+
+        if dry_run:
+            logger.info("--- 텔레그램 메시지 미리보기 ---\n%s", message)
+            logger.info("dry-run: 텔레그램 발송 생략")
+        else:
+            send_message(message)
+        logger.info("실행 완료")
+        return 0
+
+    except Exception as e:
+        logger.exception("실행 실패: %s", e)
+        # 실패 시에도 텔레그램 알림 시도 (설정된 경우)
+        try:
+            err_msg = (
+                "[반도체 레버리지 리스크 모니터링]\n\n"
+                f"❌ 오늘 점검 실패\n\n{e}"
+            )
+            send_message(err_msg)
+        except Exception:
+            logger.warning("실패 알림 텔레그램 발송도 불가")
+        return 1
+
+
+if __name__ == "__main__":
+    # 로컬 테스트: python main.py --force [--dry-run]
+    force = "--force" in sys.argv or "-f" in sys.argv
+    dry = "--dry-run" in sys.argv
+    sys.exit(run(skip_weekday_check=force, dry_run=dry))
