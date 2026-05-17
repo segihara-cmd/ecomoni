@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import logging
 import math
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -59,6 +60,35 @@ def is_weekday_kst() -> bool:
     tz = ZoneInfo(config.TIMEZONE)
     wd = datetime.now(tz).weekday()
     return wd < 5
+
+
+def is_morning_window_kst() -> bool:
+    """
+    KST 평일 아침 발송 허용 구간 (06:00~09:00).
+    GitHub Actions 스케줄 지연 시에도 메시지가 나가도록 넓게 잡음.
+    """
+    tz = ZoneInfo(config.TIMEZONE)
+    now = datetime.now(tz)
+    return now.weekday() < 5 and 6 <= now.hour < 10
+
+
+def should_skip_execution(skip_weekday_check: bool, ci_mode: bool) -> tuple[bool, str]:
+    """
+    실행 건너뛰기 여부.
+    CI 모드: cron이 UTC 평일 밤에만 돌도록 설계됨 → 주말 검사 생략, 아침 시간대만 확인.
+    """
+    if skip_weekday_check:
+        return False, ""
+
+    if ci_mode:
+        if not is_morning_window_kst():
+            return True, "CI: KST 아침 발송 시간대(06:00~10:00) 밖 — 백업 cron 대기"
+        return False, ""
+
+    if not is_weekday_kst():
+        return True, "주말(한국 기준) — 실행 건너뜀"
+
+    return False, ""
 
 
 def build_message(data: MarketData, result: RegimeResult) -> str:
@@ -112,17 +142,34 @@ def build_message(data: MarketData, result: RegimeResult) -> str:
     return "\n".join(lines)
 
 
-def run(skip_weekday_check: bool = False, dry_run: bool = False) -> int:
+def mark_sent_today() -> None:
+    """텔레그램 발송 성공 시에만 호출 (GitHub Actions 중복 방지용)."""
+    marker_dir = Path(".ecomoni-sent")
+    marker_dir.mkdir(parents=True, exist_ok=True)
+    tz = ZoneInfo(config.TIMEZONE)
+    (marker_dir / "marker.txt").write_text(
+        datetime.now(tz).isoformat(), encoding="utf-8"
+    )
+
+
+def run(
+    skip_weekday_check: bool = False,
+    dry_run: bool = False,
+    ci_mode: bool = False,
+) -> int:
     """
     메인 실행.
     Returns: 종료 코드 (0=성공, 1=실패)
     """
     log_path = setup_logging()
     logger = logging.getLogger("main")
-    logger.info("EcoMoni 실행 시작 (로그: %s)", log_path)
+    tz = ZoneInfo(config.TIMEZONE)
+    now_kst = datetime.now(tz).strftime("%Y-%m-%d %H:%M KST")
+    logger.info("EcoMoni 실행 시작 (로그: %s, 시각: %s, ci=%s)", log_path, now_kst, ci_mode)
 
-    if not skip_weekday_check and not is_weekday_kst():
-        logger.info("주말(한국 기준) — 실행 건너뜀")
+    skip, reason = should_skip_execution(skip_weekday_check, ci_mode)
+    if skip:
+        logger.info(reason)
         return 0
 
     try:
@@ -139,6 +186,8 @@ def run(skip_weekday_check: bool = False, dry_run: bool = False) -> int:
             logger.info("dry-run: 텔레그램 발송 생략")
         else:
             send_message(message)
+            if ci_mode:
+                mark_sent_today()
         logger.info("실행 완료")
         return 0
 
@@ -157,7 +206,9 @@ def run(skip_weekday_check: bool = False, dry_run: bool = False) -> int:
 
 
 if __name__ == "__main__":
-    # 로컬 테스트: python main.py --force [--dry-run]
+    # 로컬: python main.py --force [--dry-run]
+    # CI:  python main.py --ci  (GitHub Actions, KST 아침 시간대만 발송)
     force = "--force" in sys.argv or "-f" in sys.argv
     dry = "--dry-run" in sys.argv
-    sys.exit(run(skip_weekday_check=force, dry_run=dry))
+    ci = "--ci" in sys.argv or os.getenv("ECOMONI_CI", "").lower() == "true"
+    sys.exit(run(skip_weekday_check=force, dry_run=dry, ci_mode=ci))

@@ -1,12 +1,19 @@
-# 평일 07:30 KST 자동 실행
-# KST = UTC+9 → 07:30 KST = 전일 22:30 UTC
-# 월~금 07:30 KST → 일~목 22:30 UTC
+# 평일 07:30 KST 목표 (UTC 22:30 전일)
+# GitHub Actions 스케줄은 지연·누락될 수 있어 06:30~08:30 KST 구간에 여러 번 시도
+# 같은 KST 날짜에는 1회만 발송 (cache)
 name: EcoMoni Daily Monitor
 
 on:
   schedule:
-    - cron: "30 22 * * 0-4"
+    - cron: "30 21 * * 0-4"   # ~06:30 KST (월~금)
+    - cron: "30 22 * * 0-4"   # ~07:30 KST
+    - cron: "0 23 * * 0-4"    # ~08:00 KST
+    - cron: "30 23 * * 0-4"   # ~08:30 KST
   workflow_dispatch:
+
+concurrency:
+  group: ecomoni-daily
+  cancel-in-progress: false
 
 jobs:
   run-monitor:
@@ -17,31 +24,59 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: KST 날짜 (중복 발송 방지 키)
+        id: kst
+        run: echo "date=$(TZ=Asia/Seoul date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: 오늘 이미 발송했는지 확인 (스케줄만)
+        id: sent-cache
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: .ecomoni-sent
+          key: ecomoni-sent-${{ steps.kst.outputs.date }}
+
       - name: Set up Python
+        if: github.event_name == 'workflow_dispatch' || steps.sent-cache.outputs.cache-hit != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
 
       - name: Install dependencies
+        if: github.event_name == 'workflow_dispatch' || steps.sent-cache.outputs.cache-hit != 'true'
         run: pip install -r requirements.txt
 
       - name: Run EcoMoni monitor
+        if: github.event_name == 'workflow_dispatch' || steps.sent-cache.outputs.cache-hit != 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          TZ: Asia/Seoul
+          GITHUB_ACTIONS: "true"
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             python main.py --force
           else
-            python main.py
+            python main.py --ci
           fi
 
+      - name: Save sent cache
+        if: github.event_name == 'schedule' && success() && steps.sent-cache.outputs.cache-hit != 'true' && hashFiles('.ecomoni-sent/marker.txt') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .ecomoni-sent
+          key: ecomoni-sent-${{ steps.kst.outputs.date }}
+
+      - name: Skip (오늘 이미 발송됨)
+        if: github.event_name == 'schedule' && steps.sent-cache.outputs.cache-hit == 'true'
+        run: echo "KST ${{ steps.kst.outputs.date }} — 오늘은 이미 발송되어 건너뜁니다."
+
       - name: Upload logs
-        if: always()
+        if: always() && (github.event_name == 'workflow_dispatch' || steps.sent-cache.outputs.cache-hit != 'true')
         uses: actions/upload-artifact@v4
         with:
-          name: ecomoni-logs
+          name: ecomoni-logs-${{ steps.kst.outputs.date }}
           path: logs/
           retention-days: 14
