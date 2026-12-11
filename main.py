@@ -64,12 +64,14 @@ def is_weekday_kst() -> bool:
 
 def is_morning_window_kst() -> bool:
     """
-    KST 평일 아침 발송 허용 구간 (06:00~09:00).
-    GitHub Actions 스케줄 지연 시에도 메시지가 나가도록 넓게 잡음.
+    KST 평일 발송 허용 구간 (06:00 이후 종일).
+    GitHub Actions cron은 10시간 이상 지연될 수 있어(2026-12-10: 06:30 슬롯이 20:23 KST에 실행)
+    상한 시각을 두지 않는다. 늦게 실행되더라도 그날 1회는 발송한다.
+    같은 KST 날짜 중복 발송은 워크플로의 날짜별 cache(marker)가 막는다.
     """
     tz = ZoneInfo(config.TIMEZONE)
     now = datetime.now(tz)
-    return now.weekday() < 5 and 6 <= now.hour < 10
+    return now.weekday() < 5 and now.hour >= 6
 
 
 def should_skip_execution(skip_weekday_check: bool, ci_mode: bool) -> tuple[bool, str]:
@@ -82,7 +84,7 @@ def should_skip_execution(skip_weekday_check: bool, ci_mode: bool) -> tuple[bool
 
     if ci_mode:
         if not is_morning_window_kst():
-            return True, "CI: KST 아침 발송 시간대(06:00~10:00) 밖 — 백업 cron 대기"
+            return True, "CI: 발송 시간대 밖(주말 또는 KST 06:00 이전) — 대기"
         return False, ""
 
     if not is_weekday_kst():
